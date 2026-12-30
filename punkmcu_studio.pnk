@@ -362,14 +362,14 @@ fn spawn_mcu_action(st: i64, ed_ptr: i64, con_ptr: i64, act: i64) -> void {
         let s4 = bytes(" 4")
         push_all(&mut cmd, &s4)
     }
-    let tail = bytes(" 2>&1")
-    push_all(&mut cmd, &tail)
-
     let m = bytes("$ ")
     con_append_vec(st, con_ptr, &m)
     con_append_vec(st, con_ptr, &cmd)
     let nl = bytes("\n")
     con_append_vec(st, con_ptr, &nl)
+
+    let tail = bytes(" 2>&1 || echo \"[punkmcu] FAILED\"")
+    push_all(&mut cmd, &tail)
 
     let clen = vec_len(&cmd)
     let cmd_buf = ml_alloc(clen + 8)
@@ -416,7 +416,22 @@ fn poll_proc(st: i64, con_ptr: i64) -> void {
         sys_close(fd)
         ptr_w64(st, 32, -1)
         ptr_w64(st, 40, 0)
-        ptr_w64(st, 56, 1)
+        // Check console output for failure marker
+        let clen = ptr_r64(st, 72)
+        let mut is_err = 0
+        if clen >= 16 {
+            let mut k = 0
+            while k + 16 <= clen {
+                if ptr_r8(con_ptr, k) == 91 && ptr_r8(con_ptr, k + 1) == 112 &&
+                   ptr_r8(con_ptr, k + 10) == 70 && ptr_r8(con_ptr, k + 11) == 65 &&
+                   ptr_r8(con_ptr, k + 12) == 73 && ptr_r8(con_ptr, k + 13) == 76 {
+                    is_err = 1
+                    break
+                }
+                k += 1
+            }
+        }
+        ptr_w64(st, 56, if is_err == 1 { 2 } else { 1 })
         ptr_w64(st, 48, 1)
     }
 }
@@ -442,7 +457,10 @@ fn draw_code_line(gfx: i64, x: i64, y: i64, ptr: i64, len: i64) -> void {
     let mut i = 0
     while i < len {
         let ch = ptr_r8(ptr, i)
-        if ch == 34 {
+        if ch == 47 && i + 1 < len && ptr_r8(ptr, i + 1) == 47 {
+            cx = gfx_draw_buf(gfx, cx, y, ptr + i, len - i, gfx_cf(c_cm, 3))
+            return
+        } else if ch == 34 {
             let s0 = i
             i += 1
             while i < len && ptr_r8(ptr, i) != 34 {

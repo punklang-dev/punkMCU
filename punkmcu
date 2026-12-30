@@ -3,10 +3,17 @@
 # Zero bloat · Native punk RV32IM for ESP32-C3/C6/H2 · arduino-cli bridge for AVR/Xtensa/RP2040
 set -euo pipefail
 
+# Safe env when launched from 0-libc native IDEs (minimal envp without HOME)
+if [ -z "${HOME:-}" ]; then
+  HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+  export HOME="${HOME:-/tmp}"
+fi
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PUNK="${PUNK_BIN:-$ROOT/../punk}"
-ESPTOOL="${ESPTOOL_BIN:-$(command -v esptool.py || echo "$HOME/.local/bin/esptool.py")}"
-ARDUINO="${ARDUINO_CLI:-$(command -v arduino-cli || true)}"
+ESPTOOL="${ESPTOOL_BIN:-$(command -v esptool.py 2>/dev/null || echo "$HOME/.local/bin/esptool.py")}"
+ARDUINO="${ARDUINO_CLI:-$(command -v arduino-cli 2>/dev/null || true)}"
 OUT_DIR="$ROOT/build"
 mkdir -p "$OUT_DIR"
 
