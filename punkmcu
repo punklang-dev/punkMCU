@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# punkmcu — Fast Multi-Board MCU Build, Verify, Flash & Monitor CLI
+# Zero bloat · Native punk RV32IM for ESP32-C3/C6/H2 · arduino-cli bridge for AVR/Xtensa/RP2040
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+PUNK="${PUNK_BIN:-$ROOT/../punk}"
+ESPTOOL="${ESPTOOL_BIN:-$(command -v esptool.py || echo "$HOME/.local/bin/esptool.py")}"
+ARDUINO="${ARDUINO_CLI:-$(command -v arduino-cli || true)}"
+OUT_DIR="$ROOT/build"
+mkdir -p "$OUT_DIR"
+
+cmd="${1:-help}"
+
+detect_port() {
+  for p in /dev/ttyACM* /dev/ttyUSB*; do
+    if [ -e "$p" ]; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+
+board_info() {
+  local b="$1"
+  case "$b" in
+    esp32c3) echo "native|esp32c3|esp32c3|0x0|0x40380000|4194304|ESP32-C3 (RISC-V RV32IM)" ;;
+    esp32c6) echo "native|esp32c6|esp32c6|0x0|0x40800000|4194304|ESP32-C6 (RISC-V RV32IM)" ;;
+    esp32h2) echo "native|esp32h2|esp32h2|0x0|0x40800000|4194304|ESP32-H2 (RISC-V RV32IM)" ;;
+    rv32)    echo "native|rv32|none|0x0|0x0|4194304|Generic RISC-V RV32IM flat binary" ;;
+    esp32)   echo "arduino|esp32:esp32:esp32|esp32|0x1000||4194304|ESP32 Classic (Xtensa, bridge)" ;;
+    esp32s3) echo "arduino|esp32:esp32:esp32s3|esp32s3|0x0||8388608|ESP32-S3 (Xtensa, bridge)" ;;
+    esp32s2) echo "arduino|esp32:esp32:esp32s2|esp32s2|0x1000||4194304|ESP32-S2 (Xtensa, bridge)" ;;
+    uno)     echo "arduino|arduino:avr:uno|avr|||32256|Arduino Uno R3 (ATmega328P, bridge)" ;;
+    nano)    echo "arduino|arduino:avr:nano|avr|||30720|Arduino Nano (ATmega328P, bridge)" ;;
+    mega)    echo "arduino|arduino:avr:mega|avr|||253952|Arduino Mega 2560 (bridge)" ;;
+    pico)    echo "arduino|rp2040:rp2040:rpipico|rp2040|||2097152|Raspberry Pi Pico (RP2040, bridge)" ;;
+    *)       return 1 ;;
+  esac
+}
+
+case "$cmd" in
+  boards)
+    printf "%-10s %-10s %-38s\n" "BOARD" "BACKEND" "DESCRIPTION"
+    printf "%-10s %-10s %-38s\n" "-----" "-------" "-----------"
+    for b in esp32c3 esp32c6 esp32h2 rv32 esp32 esp32s3 esp32s2 uno nano mega pico; do
+      IFS='|' read -r mode target chip offs entry maxb desc <<< "$(board_info "$b")"
+      printf "%-10s %-10s %s\n" "$b" "$mode" "$desc"
+    done
+    ;;
+  detect)
+    if p="$(detect_port)"; then
+      echo "PORT=$p"
+      if [ -x "$ESPTOOL" ]; then
+        "$ESPTOOL" --port "$p" chip_id 2>/dev/null | grep -E "Chip is|Features|Crystal|MAC" || true
+      fi
+    else
+      echo "NO_BOARD_DETECTED (check data USB cable or hold BOOT while plugging)"
+      exit 1
+    fi
+    ;;
+  check)
+    file="${2:?Usage: punkmcu check <file.pnk> [board]}"
+    board="${3:-esp32c3}"
+    if [[ "$file" == *.pnk ]]; then
+      if IFS='|' read -r mode target chip offs entry maxb desc <<< "$(board_info "$board")"; then
+        if [ "$mode" = "native" ]; then
+          t0=$(date +%s%3N)
+          tmp_out="$(mktemp /tmp/punkmcu_chk_XXXXXX.bin)"
+          "$PUNK" --target="$target" "$file" "$tmp_out"
+          sz=$(stat -c%s "$tmp_out")
+          rm -f "$tmp_out"
+          t1=$(date +%s%3N)
+          echo "[punkmcu] CHECK OK ($desc) in $((t1-t0)) ms -> $sz bytes est. (0 errors, 0 C)"
+        else
+          "$PUNK" check "$file"
+        fi
+      else
+        "$PUNK" check "$file"
+      fi
+    else
+      echo "[punkmcu] Non-.pnk file ($file): use 'punkmcu build $board $file' to verify with arduino-cli"
+    fi
+    ;;
+  build)
+    board="${2:?Usage: punkmcu build <board> <file> [out]}"
+    file="${3:?Usage: punkmcu build <board> <file> [out]}"
+    IFS='|' read -r mode target chip offs entry maxb desc <<< "$(board_info "$board")"
+    base="$(basename "${file%.*}")"
+    out="${4:-$OUT_DIR/${base}_${board}.bin}"
+    t0=$(date +%s%3N)
+    if [ "$mode" = "native" ]; then
+      "$PUNK" --target="$target" "$file" "$out"
+      t1=$(date +%s%3N)
+      sz=$(stat -c%s "$out")
+      echo "[punkmcu] BUILT ($desc) in $((t1-t0)) ms -> $out ($sz bytes, 0 C, 0 ESP-IDF)"
+      if [ "$chip" != "none" ] && [ -x "$ESPTOOL" ]; then
+        "$ESPTOOL" --chip "$chip" image_info "$out" 2>/dev/null | grep -E "Entry point|Segment|Checksum" || \
+          echo "  (Note: esptool v3.3.3 lacks --chip $chip image_info; upgrade esptool>=4.6 to inspect/flash $chip)"
+      fi
+    else
+      [ -n "$ARDUINO" ] || { echo "[punkmcu] ERROR: arduino-cli required for $board"; exit 1; }
+      "$ARDUINO" compile --fqbn "$target" "$file" --output-dir "$OUT_DIR"
+      t1=$(date +%s%3N)
+      echo "[punkmcu] BUILT ($desc via arduino-cli) in $((t1-t0)) ms"
+    fi
+    ;;
+  flash)
+    board="${2:?Usage: punkmcu flash <board> <file> [port]}"
+    file="${3:?Usage: punkmcu flash <board> <file> [port]}"
+    port="${4:-$(detect_port || true)}"
+    [ -n "$port" ] || { echo "[punkmcu] ERROR: no serial port found (/dev/ttyACM* / /dev/ttyUSB*)"; exit 1; }
+    IFS='|' read -r mode target chip offs entry maxb desc <<< "$(board_info "$board")"
+    base="$(basename "${file%.*}")"
+    out="$OUT_DIR/${base}_${board}.bin"
+    if [ "$mode" = "native" ]; then
+      "$0" build "$board" "$file" "$out"
+      "$ESPTOOL" --chip "$chip" --port "$port" write_flash "$offs" "$out"
+      echo "[punkmcu] FLASHED $out -> $port ($desc)"
+    else
+      [ -n "$ARDUINO" ] || { echo "[punkmcu] ERROR: arduino-cli required for $board"; exit 1; }
+      "$ARDUINO" compile --upload -p "$port" --fqbn "$target" "$file"
+      echo "[punkmcu] UPLOADED $file -> $port ($desc)"
+    fi
+    ;;
+  run-ram)
+    board="${2:?Usage: punkmcu run-ram <board> <file> [port]}"
+    file="${3:?Usage: punkmcu run-ram <board> <file> [port]}"
+    port="${4:-$(detect_port || true)}"
+    [ -n "$port" ] || { echo "[punkmcu] ERROR: no serial port found"; exit 1; }
+    IFS='|' read -r mode target chip offs entry maxb desc <<< "$(board_info "$board")"
+    [ "$mode" = "native" ] || { echo "[punkmcu] run-ram is only supported for native punk ESP32 RISC-V boards"; exit 1; }
+    base="$(basename "${file%.*}")"
+    out="$OUT_DIR/${base}_${board}.bin"
+    "$0" build "$board" "$file" "$out"
+    "$ESPTOOL" --chip "$chip" --port "$port" --no-stub load_ram "$out"
+    ;;
+  monitor)
+    port="${2:-$(detect_port || true)}"
+    secs="${3:-5}"
+    [ -n "$port" ] || { echo "[punkmcu] ERROR: no serial port found"; exit 1; }
+    echo "[punkmcu] Monitoring $port for ${secs}s (115200 baud)..."
+    python3 - "$port" "$secs" <<'PY'
+import serial, sys, time
+port, secs = sys.argv[1], float(sys.argv[2])
+s = serial.Serial(port, 115200, timeout=0.2)
+t0 = time.time()
+try:
+    while secs <= 0 or time.time() - t0 < secs:
+        d = s.read(512)
+        if d:
+            sys.stdout.write(d.decode("utf-8", "replace"))
+            sys.stdout.flush()
+except KeyboardInterrupt:
+    pass
+finally:
+    s.close()
+PY
+    ;;
+  *)
+    echo "punkMCU v1.0 — Fast Multi-Board MCU Build / Verify / Flash Suite"
+    echo "Usage:"
+    echo "  punkmcu boards                       List supported boards (native punk + bridge)"
+    echo "  punkmcu detect                       Auto-detect connected board & chip info"
+    echo "  punkmcu check <file.pnk>             Fast syntax/type check (<2 ms)"
+    echo "  punkmcu build <board> <file> [out]   Compile & validate firmware image"
+    echo "  punkmcu flash <board> <file> [port]  Build, verify & flash to device"
+    echo "  punkmcu run-ram <board> <file> [port] Instant zero-wear IRAM execution"
+    echo "  punkmcu monitor [port] [secs]        Live USB-Serial output monitor"
+    ;;
+esac

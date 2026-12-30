@@ -1,0 +1,574 @@
+// ============================================================================
+// ai/studio_gfx.pnk — 100% Native punk 2D Framebuffer & Spanish 8-bit AA Fonts
+// ZERO FreeType, ZERO Cairo, ZERO Skia, ZERO GTK, ZERO libc!
+// Reads STUDIOFONT.DAT (49 KB: Noto Sans Regular 14, Bold 14, Bold 22,
+// DejaVu Sans Mono 13 — 128 glyphs each incl. áéíóúüñÁÉÍÓÚÜÑ¿¡°·—–…«»•€×→✓▾▸●)
+//
+// gfx struct (64 bytes via ml_alloc):
+//   +0  fb_ptr   (u32[2560*1440] flat TrueColor 0x00RRGGBB)
+//   +8  win_w
+//   +16 win_h
+//   +24 font_ptr (mmap of STUDIOFONT.DAT)
+//   +32 clip_x0
+//   +40 clip_y0
+//   +48 clip_x1
+//   +56 clip_y1
+// ============================================================================
+
+fn gfx_rgb(r: i64, g: i64, b: i64) -> i64 {
+    return ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+}
+
+fn gfx_cf(col: i64, fid: i64) -> i64 {
+    return (col & 16777215) | ((fid & 7) << 24)
+}
+
+fn gfx_clip(gfx: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> void {
+    let w = ptr_r64(gfx, 8)
+    let h = ptr_r64(gfx, 16)
+    let mut cx0 = x0
+    let mut cy0 = y0
+    let mut cx1 = x1
+    let mut cy1 = y1
+    if cx0 < 0 { cx0 = 0 }
+    if cy0 < 0 { cy0 = 0 }
+    if cx1 > w { cx1 = w }
+    if cy1 > h { cy1 = h }
+    ptr_w64(gfx, 32, cx0)
+    ptr_w64(gfx, 40, cy0)
+    ptr_w64(gfx, 48, cx1)
+    ptr_w64(gfx, 56, cy1)
+}
+
+fn gfx_unclip(gfx: i64) -> void {
+    ptr_w64(gfx, 32, 0)
+    ptr_w64(gfx, 40, 0)
+    ptr_w64(gfx, 48, ptr_r64(gfx, 8))
+    ptr_w64(gfx, 56, ptr_r64(gfx, 16))
+}
+
+fn gfx_blend(bg: i64, fg: i64, a: i64) -> i64 {
+    if a >= 252 { return fg }
+    if a <= 2 { return bg }
+    let inv = 255 - a
+    let r = (((bg >> 16) & 255) * inv + ((fg >> 16) & 255) * a + 127) / 255
+    let g = (((bg >> 8) & 255) * inv + ((fg >> 8) & 255) * a + 127) / 255
+    let b = ((bg & 255) * inv + (fg & 255) * a + 127) / 255
+    return (r << 16) | (g << 8) | b
+}
+
+fn gfx_px_blend(gfx: i64, x: i64, y: i64, col: i64, a: i64) -> void {
+    if a <= 2 { return }
+    if x < ptr_r64(gfx, 32) || x >= ptr_r64(gfx, 48) { return }
+    if y < ptr_r64(gfx, 40) || y >= ptr_r64(gfx, 56) { return }
+    let fb = ptr_r64(gfx, 0)
+    let w = ptr_r64(gfx, 8)
+    let off = (y * w + x) * 4
+    if a >= 252 {
+        ptr_w32(fb, off, col)
+    } else {
+        let bg = ptr_ru32(fb, off)
+        ptr_w32(fb, off, gfx_blend(bg, col, a))
+    }
+}
+
+fn gfx_rect(gfx: i64, x: i64, y: i64, rw: i64, rh: i64, col: i64) -> void {
+    let mut x0 = x
+    let mut y0 = y
+    let mut x1 = x + rw
+    let mut y1 = y + rh
+    let cx0 = ptr_r64(gfx, 32)
+    let cy0 = ptr_r64(gfx, 40)
+    let cx1 = ptr_r64(gfx, 48)
+    let cy1 = ptr_r64(gfx, 56)
+    if x0 < cx0 { x0 = cx0 }
+    if y0 < cy0 { y0 = cy0 }
+    if x1 > cx1 { x1 = cx1 }
+    if y1 > cy1 { y1 = cy1 }
+    if x0 >= x1 || y0 >= y1 { return }
+    let fb = ptr_r64(gfx, 0)
+    let w = ptr_r64(gfx, 8)
+    let mut py = y0
+    while py < y1 {
+        let row = py * w
+        let mut px = x0
+        while px < x1 {
+            ptr_w32(fb, (row + px) * 4, col)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// Smooth anti-aliased rounded rectangle (6px radius — Claude/Antigravity card style)
+fn gfx_rrect(gfx: i64, x: i64, y: i64, rw: i64, rh: i64, col: i64) -> void {
+    if rw < 10 || rh < 10 {
+        gfx_rect(gfx, x, y, rw, rh, col)
+        return
+    }
+    gfx_rect(gfx, x + 4, y, rw - 8, 1, col)
+    gfx_rect(gfx, x + 2, y + 1, rw - 4, 1, col)
+    gfx_rect(gfx, x + 1, y + 2, rw - 2, 2, col)
+    gfx_rect(gfx, x, y + 4, rw, rh - 8, col)
+    gfx_rect(gfx, x + 1, y + rh - 4, rw - 2, 2, col)
+    gfx_rect(gfx, x + 2, y + rh - 2, rw - 4, 1, col)
+    gfx_rect(gfx, x + 4, y + rh - 1, rw - 8, 1, col)
+    // Soft corner AA pixels
+    gfx_px_blend(gfx, x + 3, y, col, 140)
+    gfx_px_blend(gfx, x + rw - 4, y, col, 140)
+    gfx_px_blend(gfx, x + 1, y + 1, col, 160)
+    gfx_px_blend(gfx, x + rw - 2, y + 1, col, 160)
+    gfx_px_blend(gfx, x, y + 3, col, 140)
+    gfx_px_blend(gfx, x + rw - 1, y + 3, col, 140)
+    gfx_px_blend(gfx, x, y + rh - 4, col, 140)
+    gfx_px_blend(gfx, x + rw - 1, y + rh - 4, col, 140)
+    gfx_px_blend(gfx, x + 1, y + rh - 2, col, 160)
+    gfx_px_blend(gfx, x + rw - 2, y + rh - 2, col, 160)
+    gfx_px_blend(gfx, x + 3, y + rh - 1, col, 140)
+    gfx_px_blend(gfx, x + rw - 4, y + rh - 1, col, 140)
+}
+
+fn gfx_border(gfx: i64, x: i64, y: i64, rw: i64, rh: i64, col: i64) -> void {
+    if rw < 8 || rh < 8 { return }
+    gfx_rect(gfx, x + 4, y, rw - 8, 1, col)
+    gfx_rect(gfx, x + 4, y + rh - 1, rw - 8, 1, col)
+    gfx_rect(gfx, x, y + 4, 1, rh - 8, col)
+    gfx_rect(gfx, x + rw - 1, y + 4, 1, rh - 8, col)
+    gfx_px_blend(gfx, x + 2, y + 1, col, 220)
+    gfx_px_blend(gfx, x + 3, y, col, 180)
+    gfx_px_blend(gfx, x + 1, y + 2, col, 220)
+    gfx_px_blend(gfx, x + 1, y + 3, col, 200)
+    gfx_px_blend(gfx, x + rw - 3, y + 1, col, 220)
+    gfx_px_blend(gfx, x + rw - 4, y, col, 180)
+    gfx_px_blend(gfx, x + rw - 2, y + 2, col, 220)
+    gfx_px_blend(gfx, x + rw - 2, y + 3, col, 200)
+    gfx_px_blend(gfx, x + 2, y + rh - 2, col, 220)
+    gfx_px_blend(gfx, x + 3, y + rh - 1, col, 180)
+    gfx_px_blend(gfx, x + 1, y + rh - 3, col, 220)
+    gfx_px_blend(gfx, x + 1, y + rh - 4, col, 200)
+    gfx_px_blend(gfx, x + rw - 3, y + rh - 2, col, 220)
+    gfx_px_blend(gfx, x + rw - 4, y + rh - 1, col, 180)
+    gfx_px_blend(gfx, x + rw - 2, y + rh - 3, col, 220)
+    gfx_px_blend(gfx, x + rw - 2, y + rh - 4, col, 200)
+}
+
+fn gfx_dot(gfx: i64, cx: i64, cy: i64, r: i64, col: i64) -> void {
+    let r2 = r * r
+    let r_out = (r + 1) * (r + 1)
+    let mut dy = 0 - r - 1
+    while dy <= r + 1 {
+        let mut dx = 0 - r - 1
+        while dx <= r + 1 {
+            let d2 = dx * dx + dy * dy
+            if d2 <= r2 {
+                gfx_px_blend(gfx, cx + dx, cy + dy, col, 255)
+            } else if d2 < r_out {
+                let a = ((r_out - d2) * 200) / (r_out - r2)
+                gfx_px_blend(gfx, cx + dx, cy + dy, col, a)
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+// Decode one UTF-8 character from ptr[pos..len] -> returns (gid | (step << 16))
+fn gfx_utf8_decode(ptr: i64, len: i64, pos: i64) -> i64 {
+    let b0 = ptr_r8(ptr, pos)
+    if b0 < 128 {
+        if b0 >= 32 && b0 <= 126 { return (b0 - 32) | (1 << 16) }
+        return 0 | (1 << 16)
+    }
+    if b0 == 195 && pos + 1 < len {
+        let b1 = ptr_r8(ptr, pos + 1)
+        let mut gid = 0
+        if b1 == 161 { gid = 95 }       // á
+        else if b1 == 169 { gid = 96 }  // é
+        else if b1 == 173 { gid = 97 }  // í
+        else if b1 == 179 { gid = 98 }  // ó
+        else if b1 == 186 { gid = 99 }  // ú
+        else if b1 == 188 { gid = 100 } // ü
+        else if b1 == 177 { gid = 101 } // ñ
+        else if b1 == 129 { gid = 102 } // Á
+        else if b1 == 137 { gid = 103 } // É
+        else if b1 == 141 { gid = 104 } // Í
+        else if b1 == 147 { gid = 105 } // Ó
+        else if b1 == 154 { gid = 106 } // Ú
+        else if b1 == 156 { gid = 107 } // Ü
+        else if b1 == 145 { gid = 108 } // Ñ
+        else if b1 == 151 { gid = 120 } // ×
+        else { gid = 0 }
+        return gid | (2 << 16)
+    }
+    if b0 == 194 && pos + 1 < len {
+        let b1 = ptr_r8(ptr, pos + 1)
+        let mut gid = 0
+        if b1 == 191 { gid = 109 }      // ¿
+        else if b1 == 161 { gid = 110 } // ¡
+        else if b1 == 176 { gid = 111 } // °
+        else if b1 == 183 { gid = 112 } // ·
+        else if b1 == 171 { gid = 116 } // «
+        else if b1 == 187 { gid = 117 } // »
+        return gid | (2 << 16)
+    }
+    if b0 == 226 && pos + 2 < len {
+        let b1 = ptr_r8(ptr, pos + 1)
+        let b2 = ptr_r8(ptr, pos + 2)
+        let mut gid = 0
+        if b1 == 128 && b2 == 148 { gid = 113 }      // —
+        else if b1 == 128 && b2 == 147 { gid = 114 } // –
+        else if b1 == 128 && b2 == 166 { gid = 115 } // …
+        else if b1 == 128 && b2 == 162 { gid = 118 } // •
+        else if b1 == 130 && b2 == 172 { gid = 119 } // €
+        else if b1 == 134 && b2 == 146 { gid = 121 } // →
+        else if b1 == 156 && b2 == 147 { gid = 122 } // ✓
+        else if b1 == 150 && b2 == 190 { gid = 123 } // ▾
+        else if b1 == 150 && b2 == 184 { gid = 124 } // ▸
+        else if b1 == 151 && b2 == 143 { gid = 125 } // ●
+        else if b1 == 128 && b2 == 156 { gid = 126 } // “
+        else if b1 == 128 && b2 == 157 { gid = 127 } // ”
+        return gid | (3 << 16)
+    }
+    // Skip unknown UTF-8 continuation bytes safely
+    let mut step = 1
+    if (b0 & 224) == 192 && pos + 1 < len { step = 2 }
+    else if (b0 & 240) == 224 && pos + 2 < len { step = 3 }
+    else if (b0 & 248) == 240 && pos + 3 < len { step = 4 }
+    return 0 | (step << 16)
+}
+
+fn gfx_glyph_adv(gfx: i64, gid: i64, fid: i64) -> i64 {
+    let fptr = ptr_r64(gfx, 24)
+    if fptr == 0 { return 8 }
+    let ent = ((fid & 3) * 128 + (gid & 127)) * 8
+    return ptr_r8(fptr, ent + 7)
+}
+
+fn gfx_draw_glyph(gfx: i64, x: i64, y: i64, gid: i64, col_fid: i64) -> i64 {
+    let fptr = ptr_r64(gfx, 24)
+    if fptr == 0 { return x + 8 }
+    let col = col_fid & 16777215
+    let fid = (col_fid >> 24) & 3
+    let ent = (fid * 128 + (gid & 127)) * 8
+    let off = ptr_r8(fptr, ent) | (ptr_r8(fptr, ent + 1) << 8) | (ptr_r8(fptr, ent + 2) << 16)
+    let gw = ptr_r8(fptr, ent + 3)
+    let gh = ptr_r8(fptr, ent + 4)
+    let xoff = ptr_r8(fptr, ent + 5) - 128
+    let yoff = ptr_r8(fptr, ent + 6) - 128
+    let adv = ptr_r8(fptr, ent + 7)
+    if gw == 0 || gh == 0 { return x + adv }
+
+    let bx = x + xoff
+    let by = y + yoff
+    let cx0 = ptr_r64(gfx, 32)
+    let cy0 = ptr_r64(gfx, 40)
+    let cx1 = ptr_r64(gfx, 48)
+    let cy1 = ptr_r64(gfx, 56)
+    if bx + gw <= cx0 || bx >= cx1 || by + gh <= cy0 || by >= cy1 {
+        return x + adv
+    }
+    let fb = ptr_r64(gfx, 0)
+    let w = ptr_r64(gfx, 8)
+    let base = 4096 + off
+    let mut py = 0
+    while py < gh {
+        let dy = by + py
+        if dy >= cy0 && dy < cy1 {
+            let row_fb = dy * w
+            let row_a = base + py * gw
+            let mut px = 0
+            while px < gw {
+                let dx = bx + px
+                if dx >= cx0 && dx < cx1 {
+                    let a = ptr_r8(fptr, row_a + px)
+                    if a > 3 {
+                        let po = (row_fb + dx) * 4
+                        if a >= 252 {
+                            ptr_w32(fb, po, col)
+                        } else {
+                            ptr_w32(fb, po, gfx_blend(ptr_ru32(fb, po), col, a))
+                        }
+                    }
+                }
+                px += 1
+            }
+        }
+        py += 1
+    }
+    return x + adv
+}
+
+fn gfx_measure_buf(gfx: i64, ptr: i64, len: i64, fid: i64) -> i64 {
+    let mut pos = 0
+    let mut tw = 0
+    while pos < len {
+        let d = gfx_utf8_decode(ptr, len, pos)
+        let gid = d & 65535
+        let step = d >> 16
+        tw += gfx_glyph_adv(gfx, gid, fid)
+        pos += step
+    }
+    return tw
+}
+
+fn gfx_draw_buf(gfx: i64, x: i64, y: i64, ptr: i64, len: i64, col_fid: i64) -> i64 {
+    let mut cx = x
+    let mut pos = 0
+    let cx1 = ptr_r64(gfx, 48)
+    while pos < len {
+        if cx >= cx1 { break }
+        let d = gfx_utf8_decode(ptr, len, pos)
+        let gid = d & 65535
+        let step = d >> 16
+        cx = gfx_draw_glyph(gfx, cx, y, gid, col_fid)
+        pos += step
+    }
+    return cx
+}
+
+// Draw truncated single-line text with "…" if wider than max_w
+fn gfx_draw_buf_ellip(gfx: i64, x: i64, y: i64, ptr: i64, len_maxw: i64, col_fid: i64) -> i64 {
+    let len = len_maxw & 1048575
+    let max_w = len_maxw >> 20
+    let fid = (col_fid >> 24) & 3
+    let mut cx = x
+    let mut pos = 0
+    let lim = x + max_w
+    while pos < len {
+        let d = gfx_utf8_decode(ptr, len, pos)
+        let gid = d & 65535
+        let step = d >> 16
+        let adv = gfx_glyph_adv(gfx, gid, fid)
+        if cx + adv + 10 > lim && pos + step < len {
+            cx = gfx_draw_glyph(gfx, cx, y, 115, col_fid) // …
+            break
+        }
+        cx = gfx_draw_glyph(gfx, cx, y, gid, col_fid)
+        pos += step
+    }
+    return cx
+}
+
+// Zero-alloc UTF-8 VecI64 string renderer
+fn gfx_draw_str(gfx: i64, x: i64, y: i64, v: &VecI64, col_fid: i64) -> i64 {
+    let n = vec_len(v)
+    let mut cx = x
+    let mut pos = 0
+    let cx1 = ptr_r64(gfx, 48)
+    while pos < n {
+        if cx >= cx1 { break }
+        let b0 = vec_get(v, pos)
+        let mut gid = 0
+        let mut step = 1
+        if b0 < 128 {
+            if b0 >= 32 && b0 <= 126 { gid = b0 - 32 }
+        } else if b0 == 195 && pos + 1 < n {
+            let b1 = vec_get(v, pos + 1)
+            step = 2
+            if b1 == 161 { gid = 95 } else if b1 == 169 { gid = 96 } else if b1 == 173 { gid = 97 }
+            else if b1 == 179 { gid = 98 } else if b1 == 186 { gid = 99 } else if b1 == 188 { gid = 100 }
+            else if b1 == 177 { gid = 101 } else if b1 == 129 { gid = 102 } else if b1 == 137 { gid = 103 }
+            else if b1 == 141 { gid = 104 } else if b1 == 147 { gid = 105 } else if b1 == 154 { gid = 106 }
+            else if b1 == 156 { gid = 107 } else if b1 == 145 { gid = 108 } else if b1 == 151 { gid = 120 }
+        } else if b0 == 194 && pos + 1 < n {
+            let b1 = vec_get(v, pos + 1)
+            step = 2
+            if b1 == 191 { gid = 109 } else if b1 == 161 { gid = 110 } else if b1 == 176 { gid = 111 }
+            else if b1 == 183 { gid = 112 } else if b1 == 171 { gid = 116 } else if b1 == 187 { gid = 117 }
+        } else if b0 == 226 && pos + 2 < n {
+            let b1 = vec_get(v, pos + 1)
+            let b2 = vec_get(v, pos + 2)
+            step = 3
+            if b1 == 128 && b2 == 148 { gid = 113 } else if b1 == 128 && b2 == 147 { gid = 114 }
+            else if b1 == 128 && b2 == 166 { gid = 115 } else if b1 == 128 && b2 == 162 { gid = 118 }
+            else if b1 == 130 && b2 == 172 { gid = 119 } else if b1 == 134 && b2 == 146 { gid = 121 }
+            else if b1 == 156 && b2 == 147 { gid = 122 } else if b1 == 150 && b2 == 190 { gid = 123 }
+            else if b1 == 150 && b2 == 184 { gid = 124 } else if b1 == 151 && b2 == 143 { gid = 125 }
+            else if b1 == 128 && b2 == 156 { gid = 126 } else if b1 == 128 && b2 == 157 { gid = 127 }
+        }
+        cx = gfx_draw_glyph(gfx, cx, y, gid, col_fid)
+        pos += step
+    }
+    return cx
+}
+
+fn gfx_draw_int(gfx: i64, x: i64, y: i64, val: i64, col_fid: i64) -> i64 {
+    let mut cx = x
+    let mut n = val
+    if n < 0 { cx = gfx_draw_glyph(gfx, cx, y, 45 - 32, col_fid)  n = 0 - n }
+    if n == 0 { return gfx_draw_glyph(gfx, cx, y, 48 - 32, col_fid) }
+    let mut d = 1
+    while d <= n / 10 { d *= 10 }
+    while d > 0 {
+        cx = gfx_draw_glyph(gfx, cx, y, (48 + (n / d) % 10) - 32, col_fid)
+        d /= 10
+    }
+    return cx
+}
+
+// Word-wrap UTF-8 buffer ptr[0..len] at (x, y) within max_w.
+// pack = (max_w & 65535) | ((line_h & 255) << 16) | ((draw_flag & 1) << 24)
+// Supports fenced code blocks ```...``` (renders dark monospace box!) & ### headings!
+// Returns total height in pixels.
+fn gfx_wrap_md(gfx: i64, x: i64, y: i64, ptr: i64, len_pack: i64, col_fid: i64) -> i64 {
+    let len = len_pack & 1048575
+    let max_w = (len_pack >> 20) & 4095
+    let draw_flag = (len_pack >> 32) & 1
+    let base_col = col_fid & 16777215
+    let base_fid = (col_fid >> 24) & 3
+    let line_h = if base_fid == 2 { 28 } else if base_fid == 3 { 18 } else { 21 }
+    let cy0 = ptr_r64(gfx, 40)
+    let cy1 = ptr_r64(gfx, 56)
+
+    let mut cy = y
+    let mut pos = 0
+    let mut in_code = 0
+    while pos < len {
+        // Find end of current raw line
+        let mut lend = pos
+        while lend < len && ptr_r8(ptr, lend) != 10 { lend += 1 }
+        let mut rlen = lend - pos
+        if rlen > 0 && ptr_r8(ptr, pos + rlen - 1) == 13 { rlen -= 1 }
+
+        // Check ``` code fence toggle
+        if rlen >= 3 && ptr_r8(ptr, pos) == 96 && ptr_r8(ptr, pos + 1) == 96 && ptr_r8(ptr, pos + 2) == 96 {
+            in_code = 1 - in_code
+            cy += 6
+            pos = lend + 1
+            continue
+        }
+
+        if rlen == 0 {
+            cy += 9
+            pos = lend + 1
+            continue
+        }
+
+        let mut use_cf = col_fid
+        let mut use_fid = base_fid
+        let mut line_x = x
+        let mut line_w = max_w
+        let mut lstart = pos
+
+        if in_code == 1 {
+            use_fid = 3
+            use_cf = gfx_cf(8246268, 3) // #7DD3FC sky-300 mono
+            if draw_flag == 1 && cy + 20 > cy0 && cy < cy1 {
+                gfx_rect(gfx, x, cy - 2, max_w, 19, 1054236) // #10161C dark code strip
+                gfx_rect(gfx, x, cy - 2, 2, 19, 6514417)     // #6366F1 indigo accent bar
+            }
+            line_x = x + 10
+            line_w = max_w - 16
+        } else if rlen >= 3 && ptr_r8(ptr, pos) == 35 && ptr_r8(ptr, pos + 1) == 35 {
+            // Markdown heading (## / ###)
+            let mut hskip = 2
+            if ptr_r8(ptr, pos + 2) == 35 { hskip = 3 }
+            if hskip < rlen && ptr_r8(ptr, pos + hskip) == 32 { hskip += 1 }
+            lstart = pos + hskip
+            use_fid = 1
+            use_cf = gfx_cf(15857145, 1) // #F1F5F9 crisp white bold
+            cy += 3
+        } else if rlen >= 2 && (ptr_r8(ptr, pos) == 45 || ptr_r8(ptr, pos) == 42) && ptr_r8(ptr, pos + 1) == 32 {
+            // Bullet item "- " or "* "
+            if draw_flag == 1 && cy + line_h > cy0 && cy < cy1 {
+                gfx_dot(gfx, x + 6, cy + 8, 2, 14711391) // #E07A5F coral bullet
+            }
+            lstart = pos + 2
+            line_x = x + 16
+            line_w = max_w - 16
+        }
+
+        // Wrap line lstart..pos+rlen within line_w
+        let row_end = pos + rlen
+        let mut p = lstart
+        let lh = if in_code == 1 { 18 } else { line_h }
+        while p < row_end {
+            // Skip leading spaces on wrapped continuation
+            if p > lstart && in_code == 0 {
+                while p < row_end && ptr_r8(ptr, p) == 32 { p += 1 }
+                if p >= row_end { break }
+            }
+            let mut q = p
+            let mut w_acc = 0
+            let mut last_sp = -1
+            while q < row_end {
+                let b = ptr_r8(ptr, q)
+                // Strip ** bold markers visually
+                if in_code == 0 && b == 42 && q + 1 < row_end && ptr_r8(ptr, q + 1) == 42 {
+                    q += 2
+                    continue
+                }
+                if b == 32 { last_sp = q }
+                let d = gfx_utf8_decode(ptr, row_end, q)
+                let adv = gfx_glyph_adv(gfx, d & 65535, use_fid)
+                if w_acc + adv > line_w && q > p {
+                    if last_sp > p { q = last_sp }
+                    break
+                }
+                w_acc += adv
+                q += (d >> 16)
+            }
+            if q == p { q = p + 1 }
+
+            // Draw slice p..q if inside vertical clip
+            if draw_flag == 1 && cy + lh > cy0 && cy < cy1 {
+                let mut cx = line_x
+                let mut k = p
+                let mut bold_on = 0
+                while k < q {
+                    let b = ptr_r8(ptr, k)
+                    if in_code == 0 && b == 42 && k + 1 < q && ptr_r8(ptr, k + 1) == 42 {
+                        bold_on = 1 - bold_on
+                        k += 2
+                        continue
+                    }
+                    let d = gfx_utf8_decode(ptr, q, k)
+                    let mut ccf = use_cf
+                    if bold_on == 1 && in_code == 0 { ccf = gfx_cf(15857145, 1) }
+                    cx = gfx_draw_glyph(gfx, cx, cy, d & 65535, ccf)
+                    k += (d >> 16)
+                }
+            }
+            cy += lh
+            p = q
+            if p < row_end && ptr_r8(ptr, p) == 32 { p += 1 }
+        }
+        pos = lend + 1
+    }
+    let _b = base_col
+    return cy - y
+}
+
+// Save framebuffer as binary P6 PPM (for automated visual verification!)
+fn gfx_save_ppm(gfx: i64, path: &VecI64) -> i64 {
+    let w = ptr_r64(gfx, 8)
+    let h = ptr_r64(gfx, 16)
+    let fb = ptr_r64(gfx, 0)
+    let out = ml_alloc(w * h * 3 + 64)
+    // Header "P6\n<w> <h>\n255\n"
+    let mut p = 0
+    ptr_w8(out, p, 80) p += 1
+    ptr_w8(out, p, 54) p += 1
+    ptr_w8(out, p, 10) p += 1
+    let mut dw = 1
+    while dw <= w / 10 { dw *= 10 }
+    while dw > 0 { ptr_w8(out, p, 48 + (w / dw) % 10) p += 1 dw /= 10 }
+    ptr_w8(out, p, 32) p += 1
+    let mut dh = 1
+    while dh <= h / 10 { dh *= 10 }
+    while dh > 0 { ptr_w8(out, p, 48 + (h / dh) % 10) p += 1 dh /= 10 }
+    ptr_w8(out, p, 10) p += 1
+    ptr_w8(out, p, 50) p += 1 ptr_w8(out, p, 53) p += 1 ptr_w8(out, p, 53) p += 1
+    ptr_w8(out, p, 10) p += 1
+    let npix = w * h
+    let mut i = 0
+    while i < npix {
+        let c = ptr_ru32(fb, i * 4)
+        ptr_w8(out, p, (c >> 16) & 255)
+        ptr_w8(out, p + 1, (c >> 8) & 255)
+        ptr_w8(out, p + 2, c & 255)
+        p += 3
+        i += 1
+    }
+    return ml_write_file(path, out, p)
+}

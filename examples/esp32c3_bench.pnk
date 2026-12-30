@@ -1,0 +1,45 @@
+// ESP32-C3 — Live RISC-V Hardware Benchmark in 100% Pure punk!
+// Runs recursive fib(24) + integer hash + GPIO heartbeat on real silicon!
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn hash_mix(iters: i64) -> i64 {
+    let mut h = 0x1234567
+    let mut i = 0
+    while i < iters {
+        h = ((h * 1664525) + 1013904223) ^ (i << 3)
+        h = h & 0x7FFFFFFF
+        i = i + 1
+    }
+    return h
+}
+
+fn main() -> i64 {
+    mmio_write(0x60009024, 0x1800)
+    mmio_write(0x60004024, 0x0100)
+
+    usb_puts("\r\n=== punkMCU ESP32-C3 RISC-V Silicon Benchmark ===\r\n")
+    let mut run = 0
+    while true {
+        run = run + 1
+        mmio_write(0x6000400C, 0x0100) // LED ON while computing
+
+        let f24 = fib(24)
+        let hm = hash_mix(100000)
+
+        usb_puts("[run #")
+        usb_print_i64(run)
+        usb_puts("] fib(24)=")
+        usb_print_i64(f24)
+        usb_puts("  hash(100k)=")
+        usb_print_i64(hm)
+        usb_puts("\r\n")
+
+        mmio_write(0x60004008, 0x0100) // LED OFF
+        delay(2500000)
+    }
+    return 0
+}

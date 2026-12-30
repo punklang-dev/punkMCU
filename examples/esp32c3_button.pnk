@@ -1,0 +1,33 @@
+// ESP32-C3 — Interactive BOOT Button (GPIO9) + LED Speed Controller
+// Hold the physical BOOT button to switch to turbo blink & live USB-Serial telemetry!
+
+fn main() -> i64 {
+    // LED output on GPIO8
+    mmio_write(0x60009024, 0x1800)
+    mmio_write(0x60004024, 0x0100)
+    // Input with pull-up on GPIO9 (BOOT button)
+    mmio_write(0x60009028, 0x1B00)   // FUN_IE | FUN_WPU | MCU_SEL=1
+
+    usb_puts("[punkMCU] Button demo ready — press BOOT (GPIO9)!\r\n")
+
+    let mut presses = 0
+    let mut prev = 1
+    while true {
+        let gpio_in = mmio_read(0x6000403C) // GPIO_IN_REG
+        let btn = (gpio_in >> 9) & 1        // 0 = pressed, 1 = released
+
+        if btn == 0 && prev == 1 {
+            presses = presses + 1
+            usb_puts("[BTN] BOOT pressed! count=")
+            usb_print_i64(presses)
+            usb_puts("\r\n")
+        }
+        prev = btn
+
+        mmio_write(0x6000400C, 0x0100) // LED ON
+        if btn == 0 { delay(400000) } else { delay(1800000) }
+        mmio_write(0x60004008, 0x0100) // LED OFF
+        if btn == 0 { delay(400000) } else { delay(1800000) }
+    }
+    return 0
+}

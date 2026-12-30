@@ -1,0 +1,5 @@
+build/
+punkmcu_studio
+*.bin
+*.ppm
+*.png

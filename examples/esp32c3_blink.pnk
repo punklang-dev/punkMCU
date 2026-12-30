@@ -1,0 +1,27 @@
+// ESP32-C3 / C6 / H2 — Clean Bare-Metal Blink + Live USB-Serial Heartbeat
+// Compiled 100% by punk (0 C, 0 ESP-IDF, 0 FreeRTOS, 0 libc!)
+// Build:   ./punkmcu build esp32c3 examples/esp32c3_blink.pnk
+// Flash:   ./punkmcu flash esp32c3 examples/esp32c3_blink.pnk
+// RAM run: ./punkmcu run-ram esp32c3 examples/esp32c3_blink.pnk
+
+fn main() -> i64 {
+    // Configure GPIO8 (onboard LED) as output
+    mmio_write(0x60009024, 0x1800)   // IO_MUX_GPIO8_REG = GPIO
+    mmio_write(0x60004024, 0x0100)   // GPIO_ENABLE_W1TS = bit 8
+
+    usb_puts("[punkMCU] ESP32-C3 booted in 100% pure punk!\r\n")
+
+    let mut count = 0
+    while true {
+        mmio_write(0x6000400C, 0x0100) // LED ON (active-low on SuperMini)
+        count = count + 1
+        usb_puts("[punkMCU] blink #")
+        usb_print_i64(count)
+        usb_puts("\r\n")
+        delay(2000000)
+
+        mmio_write(0x60004008, 0x0100) // LED OFF
+        delay(2000000)
+    }
+    return 0
+}
